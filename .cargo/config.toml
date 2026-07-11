@@ -1,0 +1,5 @@
+# Statically link the Microsoft Visual C++ runtime into the .exe so it runs on
+# any Windows machine WITHOUT needing the "Visual C++ Redistributable" installed.
+# This is what makes the binary safe to hand to coworkers as a single file.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

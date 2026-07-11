@@ -1,0 +1,7 @@
+# Build output
+/target
+
+# Old hand-copied binaries at the repo root (releases are built by CI instead)
+/thaikeyfix.exe
+/thaikeyfix.zip
+*.pdb

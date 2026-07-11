@@ -1,0 +1,46 @@
+# Builds thaikeyfix on a Windows runner and attaches the exe (+zip) to a
+# GitHub Release — triggered by pushing a version tag like v0.1.0.
+#
+#   git tag v0.1.0
+#   git push --tags
+#
+# The static-CRT flag in .cargo/config.toml applies automatically, so the
+# released exe runs on any Windows machine with no VC++ Redistributable.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # allow the job to create the Release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}"
+          Copy-Item target/release/thaikeyfix.exe "thaikeyfix-$v-x64.exe"
+          Compress-Archive -Path "thaikeyfix-$v-x64.exe", README.md -DestinationPath "thaikeyfix-$v-x64.zip"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            thaikeyfix-*-x64.exe
+            thaikeyfix-*-x64.zip
+          generate_release_notes: true
