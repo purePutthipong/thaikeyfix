@@ -23,11 +23,13 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, TrayIconBuilder,
 };
+use winapi::um::processthreadsapi::GetCurrentThreadId;
 use winapi::um::utilapiset::Beep;
 use winapi::um::winuser::{
-    DispatchMessageW, GetAsyncKeyState, GetForegroundWindow, GetKeyboardLayout, GetMessageW,
-    GetWindowThreadProcessId, MessageBoxW, RegisterHotKey, TranslateMessage, MB_ICONINFORMATION,
-    MB_OK, MSG, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE, WM_HOTKEY,
+    DispatchMessageW, GetAsyncKeyState, GetForegroundWindow, GetGUIThreadInfo, GetKeyboardLayout,
+    GetMessageW, GetWindowThreadProcessId, MessageBoxW, PostThreadMessageW, RegisterHotKey,
+    TranslateMessage, GUITHREADINFO, MB_ICONINFORMATION, MB_OK, MSG, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VK_SPACE, WM_APP, WM_HOTKEY,
 };
 
 /// Debug-only logging: prints in `cargo run` (debug builds), compiles to nothing
@@ -59,6 +61,11 @@ const BEEP_MS: u32 = 120; // beep length in milliseconds
 const LANG_THAI_PRIMARY: usize = 0x1E; // PRIMARYLANGID of Thai (locale 0x041E)
 const LAYOUT_POLL_MS: u64 = 30; // how often the watcher checks keys + layout
 const GESTURE_WINDOW_MS: u64 = 1000; // how long after a switch-key press a beep is allowed
+
+// Thread message the watcher posts to the main thread whenever the current
+// keyboard language changes (wParam: 1 = Thai, 0 = English), so the tray icon
+// can be swapped there — the tray icon must be touched from its own thread.
+const WM_APP_LANGUAGE: u32 = WM_APP + 1;
 
 fn main() {
     // CLI mode: Explorer's right-click menu invokes this same exe with
@@ -151,9 +158,11 @@ fn main() {
         &about_item,
         &quit_item,
     ]);
-    let _tray = match TrayIconBuilder::new()
+    let tray = match TrayIconBuilder::new()
         .with_tooltip(format!("thaikeyfix — Ctrl+` (selection) / Ctrl+1 (auto)  ({SIGNATURE})"))
-        .with_icon(make_icon())
+        // Start with the icon matching the language you're in right now:
+        // blue "ท" for Thai, green "E" for English.
+        .with_icon(lang_icon(foreground_lang().1))
         .with_menu(Box::new(tray_menu))
         .build()
     {
@@ -174,7 +183,8 @@ fn main() {
     // Shared flags: the watcher thread reads these, the tray menu writes them.
     let paused = Arc::new(AtomicBool::new(false));
     let sound_on = Arc::new(AtomicBool::new(true));
-    spawn_language_sound_watcher(Arc::clone(&sound_on), Arc::clone(&paused));
+    let main_tid = unsafe { GetCurrentThreadId() };
+    spawn_language_sound_watcher(Arc::clone(&sound_on), Arc::clone(&paused), main_tid);
 
     let menu_channel = MenuEvent::receiver();
     let mut msg: MSG = unsafe { mem::zeroed() };
@@ -184,7 +194,13 @@ fn main() {
         if ret == 0 || ret == -1 {
             break;
         }
-        if msg.message == WM_HOTKEY {
+        if msg.message == WM_APP_LANGUAGE {
+            // The watcher noticed the keyboard language changed: swap the
+            // tray icon (blue "ท" = Thai, green "E" = English).
+            if let Some(t) = &tray {
+                let _ = t.set_icon(Some(lang_icon(msg.wParam != 0)));
+            }
+        } else if msg.message == WM_HOTKEY {
             let result = if paused.load(Ordering::Relaxed) {
                 Ok(()) // hotkeys ignored while paused
             } else {
@@ -265,9 +281,10 @@ fn main() {
 /// 2. The language of the foreground window actually changed. So typing a
 ///    normal ` character, or app shortcuts holding Ctrl+Shift, stay silent —
 ///    no language change follows them.
-fn spawn_language_sound_watcher(sound_on: Arc<AtomicBool>, paused: Arc<AtomicBool>) {
+fn spawn_language_sound_watcher(sound_on: Arc<AtomicBool>, paused: Arc<AtomicBool>, main_tid: u32) {
     thread::spawn(move || {
         let mut last_thai = foreground_lang().1;
+        let mut icon_thai = last_thai; // what the tray icon currently shows
         let mut gesture_at: Option<Instant> = None;
         loop {
             thread::sleep(Duration::from_millis(LAYOUT_POLL_MS));
@@ -278,6 +295,15 @@ fn spawn_language_sound_watcher(sound_on: Arc<AtomicBool>, paused: Arc<AtomicBoo
             if hwnd == 0 {
                 // No foreground window (e.g. the secure desktop); skip.
                 continue;
+            }
+            // The tray-icon indicator tracks the CURRENT language however it
+            // changed (switch key OR focusing a window in the other
+            // language) — unlike the beep, which needs a key gesture.
+            if thai != icon_thai {
+                icon_thai = thai;
+                unsafe {
+                    PostThreadMessageW(main_tid, WM_APP_LANGUAGE, usize::from(thai), 0);
+                }
             }
             let changed = thai != last_thai;
             last_thai = thai;
@@ -325,17 +351,39 @@ fn switch_gesture_down() -> bool {
 /// The keyboard language of the window the user is typing in right now.
 /// Returns (window handle as usize, is_thai). The handle is returned as a
 /// plain usize so the watcher thread can keep it across iterations (a raw
-/// HWND pointer is not Send).
+/// HWND pointer is not Send). Returns (0, false) when no reliable reading is
+/// available this instant — callers skip that tick.
 fn foreground_lang() -> (usize, bool) {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        // Each window's owning thread has its own active layout (HKL); the
-        // low word of the HKL is the language id, whose low 10 bits are the
+        let fore = GetForegroundWindow();
+        if fore.is_null() {
+            return (0, false);
+        }
+        let fore_tid = GetWindowThreadProcessId(fore, ptr::null_mut());
+
+        // For WinUI/UWP apps (Windows 11 Notepad, Settings, Store apps...)
+        // the language switch lands on the thread of the FOCUSED CHILD window
+        // deep inside the frame — the top-level window's thread keeps a stale
+        // layout forever. GetGUIThreadInfo tells us which window really has
+        // keyboard focus; classic Win32 apps just report the same thread.
+        let mut tid = fore_tid;
+        let mut gui: GUITHREADINFO = mem::zeroed();
+        gui.cbSize = mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(fore_tid, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+            tid = GetWindowThreadProcessId(gui.hwndFocus, ptr::null_mut());
+        }
+
+        // The low word of the HKL is the language id; its low 10 bits are the
         // primary language.
-        let tid = GetWindowThreadProcessId(hwnd, ptr::null_mut());
-        let hkl = GetKeyboardLayout(tid);
+        let mut hkl = GetKeyboardLayout(tid);
+        if hkl.is_null() && tid != fore_tid {
+            hkl = GetKeyboardLayout(fore_tid); // fall back to the frame thread
+        }
+        if hkl.is_null() {
+            return (0, false); // no layout info this tick; skip it
+        }
         let langid = hkl as usize & 0xFFFF;
-        (hwnd as usize, langid & 0x3FF == LANG_THAI_PRIMARY)
+        (fore as usize, langid & 0x3FF == LANG_THAI_PRIMARY)
     }
 }
 
@@ -389,22 +437,25 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Build a simple 32x32 tray icon: a diagonal split (blue / green) suggesting a
-/// two-way language swap. No external .ico file needed.
-fn make_icon() -> Icon {
-    const S: u32 = 32;
-    let mut rgba = Vec::with_capacity((S * S * 4) as usize);
-    for y in 0..S {
-        for x in 0..S {
-            let (r, g, b) = if x + y < S {
-                (30, 102, 245) // blue
-            } else {
-                (22, 163, 74) // green
-            };
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
+/// Decode one of the 32x32 PNG icons embedded in the exe (assets/icon_*.png)
+/// into a tray icon.
+fn load_icon(bytes: &[u8]) -> Icon {
+    let decoder = png::Decoder::new(bytes);
+    let mut reader = decoder.read_info().expect("bad embedded icon");
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).expect("bad embedded icon");
+    buf.truncate(info.buffer_size());
+    Icon::from_rgba(buf, info.width, info.height).expect("bad embedded icon")
+}
+
+/// Tray icon for the current language: blue "ท" for Thai, green "E" for
+/// English — a big, always-visible language indicator next to the clock.
+fn lang_icon(thai: bool) -> Icon {
+    if thai {
+        load_icon(include_bytes!("../assets/icon_th.png"))
+    } else {
+        load_icon(include_bytes!("../assets/icon_en.png"))
     }
-    Icon::from_rgba(rgba, S, S).expect("failed to build tray icon")
 }
 
 /// Ctrl+` : convert whatever the user has already highlighted.

@@ -1,6 +1,6 @@
 [package]
 name = "thaikeyfix"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Windows tray tool: fix text typed in the wrong Thai/English layout (Ctrl+` / Ctrl+1), beep on language switch, and save clipboard images to PNG from the folder right-click menu."
 license = "MIT"
@@ -9,7 +9,7 @@ repository = "https://github.com/nchotenin-tech/thaikeyfix"
 [dependencies]
 arboard = "3"
 enigo = "0.2"
-winapi = { version = "0.3", features = ["winuser", "utilapiset", "sysinfoapi", "minwinbase"] }
+winapi = { version = "0.3", features = ["winuser", "utilapiset", "sysinfoapi", "minwinbase", "processthreadsapi"] }
 tray-icon = "0.19"
 png = "0.17"
 

@@ -1,5 +1,8 @@
 # thaikeyfix
 
+**ภาษาไทย:** [คู่มือภาษาไทยอยู่ด้านล่าง ⬇](#คู่มือภาษาไทย) ·
+ฉบับ PDF สำหรับพิมพ์/ส่งต่อ: [คู่มือ-thaikeyfix.pdf](คู่มือ-thaikeyfix.pdf)
+
 A tiny background Windows program that fixes text typed with the wrong keyboard
 layout. Highlight the mistyped text in **any** application, press **Ctrl+`** (the
 key just above Tab), and it swaps the characters between the Thai (Kedmanee) and
@@ -34,8 +37,12 @@ language you just switched **to**:
 - **English** → **high** beep (1400 Hz)
 - **Thai** → **low** beep (550 Hz)
 
-So you always know which language you're about to type without looking at the
-taskbar. A beep requires **both**: a switch key was pressed (`, Alt+Shift,
+The tray icon doubles as a big language indicator: it shows a blue **ท** while
+the window you're in uses the Thai layout and a green **E** while it uses
+English — updating as you switch languages *or* move between windows, so a
+glance at the tray always tells you what you're about to type.
+
+The beep is stricter than the icon. A beep requires **both**: a switch key was pressed (`, Alt+Shift,
 Ctrl+Shift or Win+Space) within the last second, **and** the language of the
 window you're in really changed. That means clicking between windows or
 taskbar icons never beeps (no key was pressed — Windows' focus-time language
@@ -117,9 +124,9 @@ Double-click `thaikeyfix.exe` (or run it from a terminal). Then in any program:
 either select mistyped text → **Ctrl+`**, or just leave the cursor after the
 mistyped word → **Ctrl+1**.
 
-You'll see a small blue/green icon appear in the system tray (bottom-right, near
-the clock — you may need to click the `^` to expand hidden icons). Right-click it
-for:
+You'll see the language icon appear in the system tray (bottom-right, near the
+clock — you may need to click the `^` to expand hidden icons): blue **ท** =
+Thai layout active, green **E** = English. Right-click it for:
 
 - **Pause / Resume** — temporarily turn the hotkeys (and the sound) off without
   quitting.
@@ -179,7 +186,62 @@ cargo test
 ```
 Cargo.toml        dependencies (arboard, enigo, winapi, png, winreg)
 src/main.rs       hotkey registration, message loop, copy/convert/paste,
-                  language-switch sound, CLI mode for the folder menu
+                  language-switch sound + tray language icon, CLI mode
 src/layout.rs     the Kedmanee<->QWERTY table + convert() + tests
 src/clipsave.rs   clipboard-image -> PNG + Explorer context-menu registry
+assets/           embedded tray icons (ท = Thai, E = English)
 ```
+
+---
+
+## คู่มือภาษาไทย
+
+โปรแกรมเล็ก ๆ ทำงานเบื้องหลังบน Windows มีความสามารถ 3 อย่าง:
+แก้ข้อความที่พิมพ์ผิดภาษา (ลืมสลับแป้น), มีเสียงและไอคอนบอกภาษาที่กำลังใช้,
+และเซฟรูปจากคลิปบอร์ดเป็นไฟล์ PNG ด้วยเมนูคลิกขวา —
+ฉบับเต็มพร้อมภาพขั้นตอนอยู่ที่ [คู่มือ-thaikeyfix.pdf](คู่มือ-thaikeyfix.pdf)
+
+### ติดตั้ง
+
+ดาวน์โหลด `thaikeyfix-vX.Y.Z-x64.exe` จากหน้า
+[Releases](https://github.com/nchotenin-tech/thaikeyfix/releases)
+วางไว้ในโฟลเดอร์ถาวร (เช่น `C:\Tools\thaikeyfix`) แล้วดับเบิลคลิกเปิดได้เลย
+ไม่ต้องติดตั้งอะไรเพิ่ม — ครั้งแรกถ้า Windows ขึ้นจอฟ้า SmartScreen
+ให้กด **More info → Run anyway** เปิดแล้วจะเห็นไอคอนภาษาที่ tray มุมขวาล่าง
+อยากให้เปิดเองตอนเข้า Windows: กด `Win+R` พิมพ์ `shell:startup`
+แล้ววาง shortcut ของ exe ลงไป
+
+### แก้ข้อความพิมพ์ผิดภาษา
+
+| ปุ่มลัด | การใช้ |
+|---|---|
+| `Ctrl + ` ` | ไฮไลต์ข้อความที่พิมพ์ผิดก่อน แล้วกด — สลับไทย⇄อังกฤษให้ทันที |
+| `Ctrl + 1` | ไม่ต้องไฮไลต์ วางเคอร์เซอร์ท้ายคำที่ผิดแล้วกด แปลงคำล่าสุดให้เอง |
+
+เช่น `l;ylfu` → **สวัสดี**, `mflv[` → **ทดสอบ** — โปรแกรมเลือกทิศทางเองอัตโนมัติ
+
+### เสียงและไอคอนบอกภาษา
+
+กดปุ่มสลับภาษา (`` ` ``, `Alt+Shift`, `Ctrl+Shift`, `Win+Space`) แล้วจะมีเสียงสั้น ๆ
+บอกภาษาใหม่ทันที: **อังกฤษ = เสียงสูง, ไทย = เสียงต่ำ** และไอคอน tray
+เปลี่ยนตามภาษาปัจจุบันตลอดเวลา: **ท พื้นน้ำเงิน = ไทย / E พื้นเขียว = อังกฤษ**
+คลิกสลับหน้าต่างเฉย ๆ จะไม่มีเสียงรบกวน ปิด/เปิดเสียงได้ที่เมนู tray
+
+### เซฟรูปจากคลิปบอร์ดเป็น PNG
+
+จับหน้าจอ (`PrtScn` หรือ `Win+Shift+S`) หรือ copy รูปจากที่ไหนก็ได้
+แล้ว**คลิกขวาบนพื้นที่ว่างในโฟลเดอร์** → **Save clipboard image to PNG**
+ได้ไฟล์ `clip_วันที่_เวลา.png` ทันที (Windows 11 อาจต้องกด "Show more options"
+ก่อน) เมนูนี้ลงทะเบียนให้เองตอนเปิดโปรแกรม ถอนออกได้จากเมนู tray
+
+### เมนูคลิกขวาที่ไอคอน tray
+
+**Pause/Resume** พักการทำงานชั่วคราว · **Language sound: On/Off** เปิด/ปิดเสียง ·
+**Folder menu: On/Off** เพิ่ม/ถอนเมนูคลิกขวาในโฟลเดอร์ · **About...** ข้อมูลโปรแกรม ·
+**Quit** ปิดโปรแกรม
+
+### ถอนโปรแกรม
+
+ตั้ง Folder menu เป็น Off ก่อน (ถอนเมนูคลิกขวาออกจาก Windows) → Quit →
+ลบไฟล์ exe และ shortcut ใน Startup — ไม่มีไฟล์ตกค้าง
+โปรแกรมทำงานในเครื่องทั้งหมด **ไม่ส่งข้อมูลออกอินเทอร์เน็ต**
