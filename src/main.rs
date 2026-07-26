@@ -4,6 +4,7 @@
 
 mod clipsave;
 mod layout;
+mod startup;
 
 use std::{
     mem,
@@ -23,7 +24,10 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, TrayIconBuilder,
 };
+use winapi::shared::winerror::ERROR_ALREADY_EXISTS;
+use winapi::um::errhandlingapi::GetLastError;
 use winapi::um::processthreadsapi::GetCurrentThreadId;
+use winapi::um::synchapi::CreateMutexW;
 use winapi::um::utilapiset::Beep;
 use winapi::um::winuser::{
     DispatchMessageW, GetAsyncKeyState, GetForegroundWindow, GetGUIThreadInfo, GetKeyboardLayout,
@@ -77,11 +81,37 @@ fn main() {
         return;
     }
 
+    // Single instance: if thaikeyfix is already running, exit quietly instead
+    // of popping a confusing "hotkey already in use" error. The OS destroys
+    // the mutex automatically when the owning process exits, so a crashed
+    // instance never blocks the next launch. (The CLI branch above is exempt
+    // on purpose — the folder menu must work while the tray app runs.)
+    let _instance_mutex = unsafe {
+        let handle = CreateMutexW(
+            ptr::null_mut(),
+            0,
+            wide("Local\\thaikeyfix.single_instance").as_ptr(),
+        );
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            eprintln!("thaikeyfix is already running (check the tray icon). Exiting.");
+            return;
+        }
+        handle // held for the lifetime of the process
+    };
+
     // Register (or refresh) the Explorer folder menu, unless the user turned
     // it off from the tray. HKCU only — no admin prompt.
     if !clipsave::folder_menu_disabled() {
         if let Err(e) = clipsave::install_menu() {
             eprintln!("could not register the folder context menu: {e}");
+        }
+    }
+
+    // Same refresh idea for autostart: while enabled, keep the Run-key entry
+    // pointing at wherever this exe lives now.
+    if startup::autostart_enabled() {
+        if let Err(e) = startup::enable_autostart() {
+            eprintln!("could not refresh the autostart entry: {e}");
         }
     }
 
@@ -147,6 +177,15 @@ fn main() {
         true,
         None,
     );
+    let autostart_item = MenuItem::new(
+        if startup::autostart_enabled() {
+            "Start with Windows: On"
+        } else {
+            "Start with Windows: Off"
+        },
+        true,
+        None,
+    );
     let about_item = MenuItem::new("About...", true, None);
     let quit_item = MenuItem::new("Quit thaikeyfix", true, None);
     let _ = tray_menu.append_items(&[
@@ -155,6 +194,7 @@ fn main() {
         &pause_item,
         &sound_item,
         &folder_menu_item,
+        &autostart_item,
         &about_item,
         &quit_item,
     ]);
@@ -261,6 +301,21 @@ fn main() {
                         "Folder menu (save clipboard PNG): Off"
                     }),
                     Err(e) => eprintln!("folder menu toggle failed: {e}"),
+                }
+            } else if event.id == *autostart_item.id() {
+                let enable = !startup::autostart_enabled();
+                let result = if enable {
+                    startup::enable_autostart()
+                } else {
+                    startup::disable_autostart()
+                };
+                match result {
+                    Ok(()) => autostart_item.set_text(if enable {
+                        "Start with Windows: On"
+                    } else {
+                        "Start with Windows: Off"
+                    }),
+                    Err(e) => eprintln!("autostart toggle failed: {e}"),
                 }
             }
         }

@@ -133,8 +133,15 @@ Thai layout active, green **E** = English. Right-click it for:
 - **Language sound: On/Off** — toggle the language-switch beep.
 - **Folder menu (save clipboard PNG): On/Off** — add/remove the Explorer
   right-click menu entry.
+- **Start with Windows: On/Off** — launch thaikeyfix automatically at sign-in
+  (a per-user `Run` registry entry; no admin rights, fully removed when
+  toggled off).
 - **About...** — shows the version and author.
 - **Quit thaikeyfix** — stop the program.
+
+Opening the exe while thaikeyfix is already running simply does nothing — the
+running instance keeps working, so you never get a confusing "hotkey already
+in use" popup from double-launching it.
 
 The compiled `.exe` also carries the author and description under right-click →
 **Properties → Details** (embedded via `build.rs`).
@@ -144,8 +151,9 @@ testing.
 
 ### Start automatically with Windows
 
-Put a shortcut to the exe in your Startup folder. Press `Win+R`, enter
-`shell:startup`, and drop a shortcut to `thaikeyfix.exe` in there.
+Right-click the tray icon and turn on **Start with Windows** — that's it.
+(The old manual way still works too: put a shortcut to the exe in the Startup
+folder via `Win+R` → `shell:startup`.)
 
 ## Test
 
@@ -237,11 +245,14 @@ assets/           embedded tray icons (ท = Thai, E = English)
 ### เมนูคลิกขวาที่ไอคอน tray
 
 **Pause/Resume** พักการทำงานชั่วคราว · **Language sound: On/Off** เปิด/ปิดเสียง ·
-**Folder menu: On/Off** เพิ่ม/ถอนเมนูคลิกขวาในโฟลเดอร์ · **About...** ข้อมูลโปรแกรม ·
-**Quit** ปิดโปรแกรม
+**Folder menu: On/Off** เพิ่ม/ถอนเมนูคลิกขวาในโฟลเดอร์ ·
+**Start with Windows: On/Off** เปิดเองทุกครั้งที่เข้า Windows (แนะนำให้เปิด) ·
+**About...** ข้อมูลโปรแกรม · **Quit** ปิดโปรแกรม
+
+เผลอเปิดโปรแกรมซ้ำก็ไม่เป็นไร — ตัวใหม่จะปิดตัวเองเงียบ ๆ ตัวเดิมทำงานต่อตามปกติ
 
 ### ถอนโปรแกรม
 
-ตั้ง Folder menu เป็น Off ก่อน (ถอนเมนูคลิกขวาออกจาก Windows) → Quit →
-ลบไฟล์ exe และ shortcut ใน Startup — ไม่มีไฟล์ตกค้าง
+ตั้ง Folder menu เป็น Off และ Start with Windows เป็น Off ก่อน
+(ถอนรายการที่ลงทะเบียนไว้ออกจาก Windows) → Quit → ลบไฟล์ exe — ไม่มีไฟล์ตกค้าง
 โปรแกรมทำงานในเครื่องทั้งหมด **ไม่ส่งข้อมูลออกอินเทอร์เน็ต**

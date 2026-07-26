@@ -5,3 +5,7 @@
 /thaikeyfix.exe
 /thaikeyfix.zip
 *.pdb
+
+# Local wingetcreate output (manifests are submitted to microsoft/winget-pkgs,
+# they don't belong in this repo)
+/wingetout
