@@ -94,14 +94,21 @@ how every tool of this kind works.
 
 No installation needed — it's a single portable exe.
 
+- **winget** (recommended — no SmartScreen prompts):
+
+  ```powershell
+  winget install "nitichote@dev.thaikeyfix"
+  ```
+
+  If it says *No package found*, run `winget source update` once and retry.
 - **Download:** grab `thaikeyfix-vX.Y.Z-x64.exe` from the
   [Releases page](https://github.com/nchotenin-tech/thaikeyfix/releases),
   put it anywhere, and run it.
-- **winget** (once the package is approved):
 
-  ```sh
-  winget install Nitichote.Thaikeyfix
-  ```
+**Updating:** new versions don't auto-install. Run `winget upgrade --all`
+now and then to pick them up (works for every winget app at once). To get
+notified when a new version is released, click **Watch → Custom → Releases**
+at the top of this repo — GitHub will email you on each release.
 
 Or build it yourself:
 
@@ -133,9 +140,13 @@ Thai layout active, green **E** = English. Right-click it for:
 - **Language sound: On/Off** — toggle the language-switch beep.
 - **Folder menu (save clipboard PNG): On/Off** — add/remove the Explorer
   right-click menu entry.
-- **Start with Windows: On/Off** — launch thaikeyfix automatically at sign-in
-  (a per-user `Run` registry entry; no admin rights, fully removed when
-  toggled off).
+- **Start with Windows: Off / On / On (Administrator)** — click to cycle.
+  *On* launches thaikeyfix at sign-in with normal rights (a per-user `Run`
+  registry entry). *On (Administrator)* registers a Task Scheduler task that
+  starts it **elevated** at sign-in with no UAC prompts — needed for the
+  hotkeys to work inside apps that themselves run as administrator (hospital
+  software like HOSxP, etc.). Switching to/from Administrator asks for UAC
+  once, at toggle time only.
 - **About...** — shows the version and author.
 - **Quit thaikeyfix** — stop the program.
 
@@ -176,6 +187,12 @@ cargo test
 
 ## Known limitations
 
+- **Apps running as Administrator** (common for hospital/enterprise software
+  like HOSxP) won't receive the simulated keystrokes when thaikeyfix runs
+  with normal rights — Windows blocks input from lower- to higher-privilege
+  processes (UIPI). Fix: set the tray menu's **Start with Windows** to
+  **On (Administrator)** — one UAC prompt, then thaikeyfix starts elevated
+  at every sign-in and works inside those apps too.
 - It overwrites the selection via paste, so it only works where you can paste
   (most text fields; not, say, read-only views).
 - The tool waits ~150 ms after Ctrl+C and ~400 ms after Ctrl+V (so apps like
@@ -211,13 +228,33 @@ assets/           embedded tray icons (ท = Thai, E = English)
 
 ### ติดตั้ง
 
-ดาวน์โหลด `thaikeyfix-vX.Y.Z-x64.exe` จากหน้า
+วิธีที่ง่ายที่สุด — เปิด PowerShell แล้ววางบรรทัดเดียว (ไม่เจอหน้าเตือน SmartScreen):
+
+```powershell
+winget install "nitichote@dev.thaikeyfix"
+```
+
+(ถ้าขึ้น *No package found* ให้รัน `winget source update` หนึ่งครั้งแล้วลองใหม่
+เสร็จแล้วปิด-เปิด PowerShell ใหม่ พิมพ์ `thaikeyfix` เพื่อเปิดโปรแกรม)
+
+หรือดาวน์โหลด `thaikeyfix-vX.Y.Z-x64.exe` จากหน้า
 [Releases](https://github.com/nchotenin-tech/thaikeyfix/releases)
-วางไว้ในโฟลเดอร์ถาวร (เช่น `C:\Tools\thaikeyfix`) แล้วดับเบิลคลิกเปิดได้เลย
-ไม่ต้องติดตั้งอะไรเพิ่ม — ครั้งแรกถ้า Windows ขึ้นจอฟ้า SmartScreen
-ให้กด **More info → Run anyway** เปิดแล้วจะเห็นไอคอนภาษาที่ tray มุมขวาล่าง
-อยากให้เปิดเองตอนเข้า Windows: กด `Win+R` พิมพ์ `shell:startup`
-แล้ววาง shortcut ของ exe ลงไป
+วางไว้ในโฟลเดอร์ถาวร (เช่น `C:\Tools\thaikeyfix`) แล้วดับเบิลคลิก —
+ครั้งแรกถ้า Windows ขึ้นจอฟ้า SmartScreen ให้กด **More info → Run anyway**
+
+เปิดแล้วจะเห็นไอคอนภาษาที่ tray มุมขวาล่าง แนะนำคลิกขวาไอคอน →
+เปิด **Start with Windows** ให้โปรแกรมมาเองทุกครั้งที่เปิดเครื่อง
+
+**อัปเดตเวอร์ชันใหม่:** โปรแกรมไม่อัปเดตตัวเอง — รัน `winget upgrade --all`
+เป็นครั้งคราวเพื่อรับเวอร์ชันล่าสุด และถ้าอยากได้อีเมลแจ้งทุกครั้งที่ออกเวอร์ชันใหม่
+กดปุ่ม **Watch → Custom → Releases** ที่หัว repo นี้ได้เลย
+
+**ใช้กับโปรแกรมที่รันแบบ Administrator (เช่น HOSxP):** ถ้ากดปุ่มลัดใน
+โปรแกรมพวกนี้แล้วไม่มีอะไรเกิดขึ้น เป็นเพราะ Windows ห้ามโปรแกรมสิทธิ์ธรรมดา
+ส่งปุ่มเข้าโปรแกรมสิทธิ์ admin — แก้ง่าย ๆ: คลิกขวาไอคอน tray แล้วกด
+**Start with Windows** ให้เป็น **On (Administrator)** (กดวนได้: Off → On →
+On (Administrator)) ยืนยัน UAC หนึ่งครั้ง จากนั้นทุกครั้งที่เข้า Windows
+โปรแกรมจะเปิดด้วยสิทธิ์ admin เองเงียบ ๆ และใช้ในโปรแกรมเหล่านั้นได้ทันที
 
 ### แก้ข้อความพิมพ์ผิดภาษา
 

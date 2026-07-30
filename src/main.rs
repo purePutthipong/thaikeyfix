@@ -26,9 +26,12 @@ use tray_icon::{
 };
 use winapi::shared::winerror::ERROR_ALREADY_EXISTS;
 use winapi::um::errhandlingapi::GetLastError;
+use winapi::um::handleapi::CloseHandle;
 use winapi::um::processthreadsapi::GetCurrentThreadId;
-use winapi::um::synchapi::CreateMutexW;
+use winapi::um::shellapi::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use winapi::um::synchapi::{CreateMutexW, WaitForSingleObject};
 use winapi::um::utilapiset::Beep;
+use winapi::um::winbase::INFINITE;
 use winapi::um::winuser::{
     DispatchMessageW, GetAsyncKeyState, GetForegroundWindow, GetGUIThreadInfo, GetKeyboardLayout,
     GetMessageW, GetWindowThreadProcessId, MessageBoxW, PostThreadMessageW, RegisterHotKey,
@@ -71,6 +74,11 @@ const GESTURE_WINDOW_MS: u64 = 1000; // how long after a switch-key press a beep
 // can be swapped there — the tray icon must be touched from its own thread.
 const WM_APP_LANGUAGE: u32 = WM_APP + 1;
 
+// Posted back to the main thread after an elevated helper (UAC) finishes
+// installing/removing the admin autostart task, so the tray menu text can be
+// refreshed to whatever state actually resulted (the user may cancel UAC).
+const WM_APP_STARTUP: u32 = WM_APP + 2;
+
 fn main() {
     // CLI mode: Explorer's right-click menu invokes this same exe with
     // `--save-clipboard-png "<folder>"`. Do the one job and exit — no tray,
@@ -79,6 +87,24 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--save-clipboard-png") {
         run_save_clipboard(args.get(2).map(String::as_str));
         return;
+    }
+    // Elevated helper modes: the tray instance relaunches this exe through
+    // UAC ("runas") with one of these flags to create/remove the
+    // Task Scheduler entry that starts thaikeyfix as administrator at logon.
+    match args.get(1).map(String::as_str) {
+        Some("--install-admin-task") => {
+            if let Err(e) = startup::install_admin_task() {
+                show_error(&format!("Could not create the admin startup task:\n{e}"));
+            }
+            return;
+        }
+        Some("--remove-admin-task") => {
+            if let Err(e) = startup::remove_admin_task() {
+                show_error(&format!("Could not remove the admin startup task:\n{e}"));
+            }
+            return;
+        }
+        _ => {}
     }
 
     // Single instance: if thaikeyfix is already running, exit quietly instead
@@ -177,15 +203,7 @@ fn main() {
         true,
         None,
     );
-    let autostart_item = MenuItem::new(
-        if startup::autostart_enabled() {
-            "Start with Windows: On"
-        } else {
-            "Start with Windows: Off"
-        },
-        true,
-        None,
-    );
+    let autostart_item = MenuItem::new(startup_menu_text(startup::mode()), true, None);
     let about_item = MenuItem::new("About...", true, None);
     let quit_item = MenuItem::new("Quit thaikeyfix", true, None);
     let _ = tray_menu.append_items(&[
@@ -239,6 +257,22 @@ fn main() {
             // tray icon (blue "ท" = Thai, green "E" = English).
             if let Some(t) = &tray {
                 let _ = t.set_icon(Some(lang_icon(msg.wParam != 0)));
+            }
+        } else if msg.message == WM_APP_STARTUP {
+            // The elevated helper finished (or the user cancelled UAC):
+            // show whatever startup state is actually registered now.
+            let mode = startup::mode();
+            autostart_item.set_text(startup_menu_text(mode));
+            if mode == startup::StartupMode::OnAdmin {
+                // The task covers future sign-ins; the instance running right
+                // now is still non-elevated. Tell the user how to switch over
+                // immediately if they need admin mode today.
+                show_error(
+                    "Admin startup is set — thaikeyfix will start as administrator \
+                     automatically from your next sign-in.\n\nTo use admin mode right \
+                     now: Quit thaikeyfix from this tray menu, then start it once \
+                     from an administrator terminal (or just sign out and back in).",
+                );
             }
         } else if msg.message == WM_HOTKEY {
             let result = if paused.load(Ordering::Relaxed) {
@@ -303,19 +337,24 @@ fn main() {
                     Err(e) => eprintln!("folder menu toggle failed: {e}"),
                 }
             } else if event.id == *autostart_item.id() {
-                let enable = !startup::autostart_enabled();
-                let result = if enable {
-                    startup::enable_autostart()
-                } else {
-                    startup::disable_autostart()
-                };
-                match result {
-                    Ok(()) => autostart_item.set_text(if enable {
-                        "Start with Windows: On"
-                    } else {
-                        "Start with Windows: Off"
-                    }),
-                    Err(e) => eprintln!("autostart toggle failed: {e}"),
+                // Cycle Off -> On -> On (Administrator) -> Off. Steps that
+                // touch the admin task need elevation, so they go through a
+                // UAC-elevated helper; the menu text is refreshed when the
+                // helper reports back (WM_APP_STARTUP) — the user may cancel.
+                match startup::mode() {
+                    startup::StartupMode::Off => {
+                        match startup::enable_autostart() {
+                            Ok(()) => autostart_item
+                                .set_text(startup_menu_text(startup::StartupMode::On)),
+                            Err(e) => eprintln!("autostart toggle failed: {e}"),
+                        }
+                    }
+                    startup::StartupMode::On => {
+                        spawn_elevated("--install-admin-task", main_tid);
+                    }
+                    startup::StartupMode::OnAdmin => {
+                        spawn_elevated("--remove-admin-task", main_tid);
+                    }
                 }
             }
         }
@@ -439,6 +478,57 @@ fn foreground_lang() -> (usize, bool) {
         }
         let langid = hkl as usize & 0xFFFF;
         (fore as usize, langid & 0x3FF == LANG_THAI_PRIMARY)
+    }
+}
+
+/// Tray-menu label for each startup mode.
+fn startup_menu_text(mode: startup::StartupMode) -> &'static str {
+    match mode {
+        startup::StartupMode::Off => "Start with Windows: Off",
+        startup::StartupMode::On => "Start with Windows: On",
+        startup::StartupMode::OnAdmin => "Start with Windows: On (Administrator)",
+    }
+}
+
+/// Relaunch this exe elevated (UAC "runas") with `flag`, wait for it to
+/// finish on a background thread, then post WM_APP_STARTUP to the main
+/// thread so the tray menu can show the resulting state. If the user cancels
+/// the UAC prompt, ShellExecuteExW fails and we just report back unchanged.
+fn spawn_elevated(flag: &'static str, main_tid: u32) {
+    thread::spawn(move || {
+        if let Ok(exe) = std::env::current_exe() {
+            let exe_w = wide(&exe.to_string_lossy());
+            let verb_w = wide("runas");
+            let params_w = wide(flag);
+            unsafe {
+                let mut info: SHELLEXECUTEINFOW = mem::zeroed();
+                info.cbSize = mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+                info.fMask = SEE_MASK_NOCLOSEPROCESS;
+                info.lpVerb = verb_w.as_ptr();
+                info.lpFile = exe_w.as_ptr();
+                info.lpParameters = params_w.as_ptr();
+                // nShow = 0 (SW_HIDE); the helper has no window anyway.
+                if ShellExecuteExW(&mut info) != 0 && !info.hProcess.is_null() {
+                    WaitForSingleObject(info.hProcess, INFINITE);
+                    CloseHandle(info.hProcess);
+                }
+            }
+        }
+        unsafe {
+            PostThreadMessageW(main_tid, WM_APP_STARTUP, 0, 0);
+        }
+    });
+}
+
+/// Small error popup (used by the elevated helper modes, which have no tray).
+fn show_error(msg: &str) {
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            wide(msg).as_ptr(),
+            wide("thaikeyfix").as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 
