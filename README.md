@@ -1,3 +1,23 @@
+# thaikeyfix (fork by purePutthipong)
+
+Fork of [nchotenin-tech/thaikeyfix](https://github.com/nchotenin-tech/thaikeyfix)
+(MIT). The original README follows below; these are the differences:
+
+| | Upstream 0.4.0 | This fork |
+|---|---|---|
+| Hotkeys | Ctrl+` / Ctrl+1 (taken from every app: VS Code terminal, Chrome tab 1, Excel Format Cells) | **Ctrl+Alt+Space** = fix the word before the cursor, **Ctrl+Alt+Shift+Space** = fix the selection |
+| Clipboard | Restored only plain text: a copied image, file or formatted text was destroyed; a failed copy could leave an internal sentinel string behind | Every memory-backed format is snapshotted and restored; temporary text is hidden from Win+V history and cloud clipboard |
+| Fixing a Thai run (e.g. `hello` typed in Thai mode) | Shift+Left per code point over-selected, eating the character before the word | Selection is verified by copying it and adjusted before pasting |
+| After a fix | Layout unchanged | Focused window switches to the language the text was converted into |
+| Admin autostart | Elevated logon task pointing at a user-writable exe (silent elevation for anything that can overwrite the exe; task XML staged in %TEMP%) | Removed |
+| Folder right-click menu, language beep | On by default, menu re-written to the registry on every start; beep setting not remembered | Off by default, opt-in from the tray, remembered |
+| Feedback | Failures were silent (errors went to a console release builds don't have) | Short low beep when a press converts nothing |
+
+Build: `cargo test && cargo build --release`. CI builds the exe on every push
+to `main` (Actions -> CI -> artifact `thaikeyfix-exe`).
+
+---
+
 # thaikeyfix
 
 **ภาษาไทย:** [คู่มือภาษาไทยอยู่ด้านล่าง ⬇](#คู่มือภาษาไทย) ·

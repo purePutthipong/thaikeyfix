@@ -1,0 +1,29 @@
+# Fork CI: run the tests and build the exe on every push to main, and keep
+# the exe as a downloadable workflow artifact (no release needed).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: thaikeyfix-exe
+          path: target/release/thaikeyfix.exe

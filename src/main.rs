@@ -2,11 +2,14 @@
 // background. In debug builds the console stays so you can see log output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipguard;
 mod clipsave;
 mod layout;
+mod prefs;
 mod startup;
 
 use std::{
+    error::Error,
     mem,
     path::PathBuf,
     ptr,
@@ -18,25 +21,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arboard::Clipboard;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, TrayIconBuilder,
 };
+use winapi::shared::minwindef::{HKL, LPARAM};
 use winapi::shared::winerror::ERROR_ALREADY_EXISTS;
 use winapi::um::errhandlingapi::GetLastError;
-use winapi::um::handleapi::CloseHandle;
 use winapi::um::processthreadsapi::GetCurrentThreadId;
-use winapi::um::shellapi::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use winapi::um::synchapi::{CreateMutexW, WaitForSingleObject};
+use winapi::um::synchapi::CreateMutexW;
 use winapi::um::utilapiset::Beep;
-use winapi::um::winbase::INFINITE;
 use winapi::um::winuser::{
     DispatchMessageW, GetAsyncKeyState, GetForegroundWindow, GetGUIThreadInfo, GetKeyboardLayout,
-    GetMessageW, GetWindowThreadProcessId, MessageBoxW, PostThreadMessageW, RegisterHotKey,
-    TranslateMessage, GUITHREADINFO, MB_ICONINFORMATION, MB_OK, MSG, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT, VK_SPACE, WM_APP, WM_HOTKEY,
+    GetKeyboardLayoutList, GetMessageW, GetWindowThreadProcessId, MessageBoxW, PostMessageW,
+    PostThreadMessageW, RegisterHotKey, TranslateMessage, GUITHREADINFO, MB_ICONINFORMATION, MB_OK,
+    MSG, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE, WM_APP, WM_HOTKEY,
+    WM_INPUTLANGCHANGEREQUEST,
 };
 
 /// Debug-only logging: prints in `cargo run` (debug builds), compiles to nothing
@@ -50,68 +51,70 @@ macro_rules! dlog {
     }};
 }
 
+type AnyResult<T> = Result<T, Box<dyn Error>>;
+
 const SIGNATURE: &str = "nitichote@dev";
+const FORK_NOTE: &str = "fork: purePutthipong";
 
-const HOTKEY_ID_SELECT: i32 = 1; // Ctrl+`  -> convert the current selection
-const HOTKEY_ID_AUTO: i32 = 2; // Ctrl+1  -> auto-grab the last same-script run
+// Fork change: upstream used Ctrl+` and Ctrl+1, which RegisterHotKey steals
+// from every app (VS Code's terminal toggle, Chrome's first tab, Excel's
+// Format Cells...). Ctrl+Alt+Space is unused by those.
+const HOTKEY_ID_AUTO: i32 = 1; // fix the word before the cursor
+const HOTKEY_ID_SELECT: i32 = 2; // fix the highlighted text
+const HOTKEY_AUTO_LABEL: &str = "Ctrl+Alt+Space";
+const HOTKEY_SELECT_LABEL: &str = "Ctrl+Alt+Shift+Space";
+const MOD_ALT: u32 = 0x0001;
 const MOD_CONTROL: u32 = 0x0002;
+const MOD_SHIFT: u32 = 0x0004;
 const MOD_NOREPEAT: u32 = 0x4000;
-const VK_OEM_3: i32 = 0xC0; // the ` / ~ key, just above Tab
-const VK_1: i32 = 0x31; // the main-row '1' key
+const VK_OEM_3: i32 = 0xC0; // the ` / ~ key (Thai legacy language toggle)
 
-// Language-switch sound: when the keyboard layout of the window you're typing
-// in flips between Thai and English, play a short beep matching the NEW
-// language — high pitch for English, low pitch for Thai.
-const BEEP_EN_HZ: u32 = 1400; // English -> high tone
-const BEEP_TH_HZ: u32 = 550; // Thai -> low tone
-const BEEP_MS: u32 = 120; // beep length in milliseconds
+// Language-switch sound: high pitch for English, low pitch for Thai.
+const BEEP_EN_HZ: u32 = 1400;
+const BEEP_TH_HZ: u32 = 550;
+const BEEP_MS: u32 = 120;
+// Short, low "nothing happened" tone when a hotkey press converts nothing.
+const FAIL_BEEP_HZ: u32 = 250;
+const FAIL_BEEP_MS: u32 = 70;
+
 const LANG_THAI_PRIMARY: usize = 0x1E; // PRIMARYLANGID of Thai (locale 0x041E)
+const LANG_ENGLISH_PRIMARY: usize = 0x09; // PRIMARYLANGID of English
 const LAYOUT_POLL_MS: u64 = 30; // how often the watcher checks keys + layout
 const GESTURE_WINDOW_MS: u64 = 1000; // how long after a switch-key press a beep is allowed
+
+const COPY_POLL_MS: u64 = 20; // how often to check whether Ctrl+C landed
+const COPY_POLL_TRIES: u32 = 40; // ~0.8 s before giving up
+const KEY_SETTLE_MS: u64 = 30; // pause after simulated navigation keys
+const PASTE_SETTLE_MS: u64 = 400; // Word reads the clipboard a beat after Ctrl+V
+const SELECT_FIX_ATTEMPTS: u32 = 3; // tries to line the selection up with the word
+
+const PREF_SOUND: &str = "sound_enabled"; // fork: off by default, remembered
 
 // Thread message the watcher posts to the main thread whenever the current
 // keyboard language changes (wParam: 1 = Thai, 0 = English), so the tray icon
 // can be swapped there — the tray icon must be touched from its own thread.
 const WM_APP_LANGUAGE: u32 = WM_APP + 1;
 
-// Posted back to the main thread after an elevated helper (UAC) finishes
-// installing/removing the admin autostart task, so the tray menu text can be
-// refreshed to whatever state actually resulted (the user may cancel UAC).
-const WM_APP_STARTUP: u32 = WM_APP + 2;
+struct TrayItems {
+    pause: MenuItem,
+    sound: MenuItem,
+    folder_menu: MenuItem,
+    autostart: MenuItem,
+    about: MenuItem,
+    quit: MenuItem,
+}
 
 fn main() {
     // CLI mode: Explorer's right-click menu invokes this same exe with
-    // `--save-clipboard-png "<folder>"`. Do the one job and exit — no tray,
-    // no hotkeys, and it doesn't conflict with the normal instance running.
+    // `--save-clipboard-png "<folder>"`. Do the one job and exit.
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--save-clipboard-png") {
         run_save_clipboard(args.get(2).map(String::as_str));
         return;
     }
-    // Elevated helper modes: the tray instance relaunches this exe through
-    // UAC ("runas") with one of these flags to create/remove the
-    // Task Scheduler entry that starts thaikeyfix as administrator at logon.
-    match args.get(1).map(String::as_str) {
-        Some("--install-admin-task") => {
-            if let Err(e) = startup::install_admin_task() {
-                show_error(&format!("Could not create the admin startup task:\n{e}"));
-            }
-            return;
-        }
-        Some("--remove-admin-task") => {
-            if let Err(e) = startup::remove_admin_task() {
-                show_error(&format!("Could not remove the admin startup task:\n{e}"));
-            }
-            return;
-        }
-        _ => {}
-    }
 
-    // Single instance: if thaikeyfix is already running, exit quietly instead
-    // of popping a confusing "hotkey already in use" error. The OS destroys
-    // the mutex automatically when the owning process exits, so a crashed
-    // instance never blocks the next launch. (The CLI branch above is exempt
-    // on purpose — the folder menu must work while the tray app runs.)
+    // Single instance: if thaikeyfix is already running, exit quietly. The OS
+    // destroys the mutex when the owning process exits.
     let _instance_mutex = unsafe {
         let handle = CreateMutexW(
             ptr::null_mut(),
@@ -125,125 +128,99 @@ fn main() {
         handle // held for the lifetime of the process
     };
 
-    // Register (or refresh) the Explorer folder menu, unless the user turned
-    // it off from the tray. HKCU only — no admin prompt.
-    if !clipsave::folder_menu_disabled() {
-        if let Err(e) = clipsave::install_menu() {
-            eprintln!("could not register the folder context menu: {e}");
-        }
-    }
-
-    // Same refresh idea for autostart: while enabled, keep the Run-key entry
-    // pointing at wherever this exe lives now.
+    sync_folder_menu();
+    // While autostart is on, keep the Run-key entry pointing at this exe.
     if startup::autostart_enabled() {
         if let Err(e) = startup::enable_autostart() {
             eprintln!("could not refresh the autostart entry: {e}");
         }
     }
 
-    // Register two global hotkeys. hwnd = null ties them to this thread; the
-    // WM_HOTKEY messages (distinguished by wParam = the id) arrive in the loop
-    // below. We avoid Alt-based hotkeys because Alt drives Word's ribbon.
-    let ok_select = unsafe {
-        RegisterHotKey(ptr::null_mut(), HOTKEY_ID_SELECT, MOD_CONTROL | MOD_NOREPEAT, VK_OEM_3 as u32)
-    };
-    let ok_auto = unsafe {
-        RegisterHotKey(ptr::null_mut(), HOTKEY_ID_AUTO, MOD_CONTROL | MOD_NOREPEAT, VK_1 as u32)
-    };
-    if ok_select == 0 {
-        eprintln!("Failed to register Ctrl+` (another program may already own it).");
-    }
-    if ok_auto == 0 {
-        eprintln!("Failed to register Ctrl+1 (another program may already own it).");
-    }
-    // Show a visible popup if a hotkey could not be registered. Release builds
-    // have no console, so this is how a coworker learns a hotkey is taken.
-    if ok_select == 0 || ok_auto == 0 {
-        let mut m = String::from(
-            "thaikeyfix could not register these hotkeys — another program on this PC may already use them:\n\n",
-        );
-        if ok_select == 0 {
-            m.push_str("   - Ctrl + `   (selection mode)\n");
-        }
-        if ok_auto == 0 {
-            m.push_str("   - Ctrl + 1   (auto mode)\n");
-        }
-        m.push_str("\nClose whatever uses that shortcut, or ask for a different hotkey.");
-        unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                wide(&m).as_ptr(),
-                wide("thaikeyfix").as_ptr(),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        }
-    }
-    if ok_select == 0 && ok_auto == 0 {
+    if !register_hotkeys() {
         eprintln!("No hotkeys available. Exiting.");
         return;
     }
-    eprintln!(
-        "Hotkey registration: Ctrl+` = {}, Ctrl+1 = {}",
-        if ok_select != 0 { "OK" } else { "FAILED (already in use?)" },
-        if ok_auto != 0 { "OK" } else { "FAILED (already in use?)" },
-    );
-    // Add a system-tray icon (next to the clock) with a right-click Quit, so
-    // the app is visible and easy to stop even though it has no window.
-    let tray_menu = Menu::new();
-    // A disabled item shows the author's signature as static info text.
-    let sig_item = MenuItem::new(format!("thaikeyfix  •  {SIGNATURE}"), false, None);
-    let pause_item = MenuItem::new("Pause", true, None);
-    let sound_item = MenuItem::new("Language sound: On", true, None);
-    let folder_menu_item = MenuItem::new(
-        if clipsave::folder_menu_disabled() {
-            "Folder menu (save clipboard PNG): Off"
-        } else {
-            "Folder menu (save clipboard PNG): On"
-        },
-        true,
-        None,
-    );
-    let autostart_item = MenuItem::new(startup_menu_text(startup::mode()), true, None);
-    let about_item = MenuItem::new("About...", true, None);
-    let quit_item = MenuItem::new("Quit thaikeyfix", true, None);
-    let _ = tray_menu.append_items(&[
-        &sig_item,
-        &PredefinedMenuItem::separator(),
-        &pause_item,
-        &sound_item,
-        &folder_menu_item,
-        &autostart_item,
-        &about_item,
-        &quit_item,
-    ]);
-    let tray = match TrayIconBuilder::new()
-        .with_tooltip(format!("thaikeyfix — Ctrl+` (selection) / Ctrl+1 (auto)  ({SIGNATURE})"))
-        // Start with the icon matching the language you're in right now:
-        // blue "ท" for Thai, green "E" for English.
-        .with_icon(lang_icon(foreground_lang().1))
-        .with_menu(Box::new(tray_menu))
-        .build()
-    {
-        Ok(t) => Some(t),
-        Err(e) => {
-            eprintln!("could not create tray icon: {e}");
-            None
-        }
-    };
+
+    let sound_on = Arc::new(AtomicBool::new(prefs::get_bool(PREF_SOUND, false)));
+    let paused = Arc::new(AtomicBool::new(false));
+    let items = build_tray_items(sound_on.load(Ordering::Relaxed));
+    let tray = build_tray(&items);
 
     eprintln!("thaikeyfix is running.");
-    eprintln!("  - Ctrl+`  : convert the text you have highlighted.");
-    eprintln!("  - Ctrl+1  : no need to highlight — auto-grab the last word/run and convert it.");
-    eprintln!("  - It auto-detects Thai vs English and swaps the layout.");
-    eprintln!("  - Switching the keyboard language beeps: high = English, low = Thai.");
-    eprintln!("  - Right-click the tray icon and choose Quit to stop it.");
+    eprintln!("  - {HOTKEY_AUTO_LABEL}: fix the word just before the cursor.");
+    eprintln!("  - {HOTKEY_SELECT_LABEL}: fix the text you highlighted.");
 
-    // Shared flags: the watcher thread reads these, the tray menu writes them.
-    let paused = Arc::new(AtomicBool::new(false));
-    let sound_on = Arc::new(AtomicBool::new(true));
     let main_tid = unsafe { GetCurrentThreadId() };
     spawn_language_sound_watcher(Arc::clone(&sound_on), Arc::clone(&paused), main_tid);
+    run_message_loop(&items, tray.as_ref(), &paused, &sound_on);
+}
 
+/// Register both global hotkeys; warn with a popup about any that are taken.
+/// Returns false when neither could be registered.
+fn register_hotkeys() -> bool {
+    let register = |id: i32, mods: u32| unsafe {
+        RegisterHotKey(ptr::null_mut(), id, mods | MOD_NOREPEAT, VK_SPACE as u32) != 0
+    };
+    let ok_auto = register(HOTKEY_ID_AUTO, MOD_CONTROL | MOD_ALT);
+    let ok_select = register(HOTKEY_ID_SELECT, MOD_CONTROL | MOD_ALT | MOD_SHIFT);
+    if !ok_auto || !ok_select {
+        let mut m = String::from(
+            "thaikeyfix could not register these hotkeys — another program on this PC may already use them:\n\n",
+        );
+        if !ok_auto {
+            m.push_str(&format!("   - {HOTKEY_AUTO_LABEL}   (fix last word)\n"));
+        }
+        if !ok_select {
+            m.push_str(&format!("   - {HOTKEY_SELECT_LABEL}   (fix selection)\n"));
+        }
+        show_message(&m);
+    }
+    ok_auto || ok_select
+}
+
+fn build_tray_items(sound_on: bool) -> TrayItems {
+    TrayItems {
+        pause: MenuItem::new("Pause", true, None),
+        sound: MenuItem::new(sound_text(sound_on), true, None),
+        folder_menu: MenuItem::new(folder_menu_text(clipsave::folder_menu_enabled()), true, None),
+        autostart: MenuItem::new(autostart_text(startup::autostart_enabled()), true, None),
+        about: MenuItem::new("About...", true, None),
+        quit: MenuItem::new("Quit thaikeyfix", true, None),
+    }
+}
+
+/// System-tray icon (next to the clock): blue "ท" for Thai, green "E" for
+/// English, with a right-click menu.
+fn build_tray(items: &TrayItems) -> Option<tray_icon::TrayIcon> {
+    let menu = Menu::new();
+    let sig_item = MenuItem::new(format!("thaikeyfix  •  {SIGNATURE}  •  {FORK_NOTE}"), false, None);
+    let _ = menu.append_items(&[
+        &sig_item,
+        &PredefinedMenuItem::separator(),
+        &items.pause,
+        &items.sound,
+        &items.folder_menu,
+        &items.autostart,
+        &items.about,
+        &items.quit,
+    ]);
+    TrayIconBuilder::new()
+        .with_tooltip(format!(
+            "thaikeyfix — {HOTKEY_AUTO_LABEL} (last word) / {HOTKEY_SELECT_LABEL} (selection)"
+        ))
+        .with_icon(lang_icon(foreground_lang().1))
+        .with_menu(Box::new(menu))
+        .build()
+        .map_err(|e| eprintln!("could not create tray icon: {e}"))
+        .ok()
+}
+
+fn run_message_loop(
+    items: &TrayItems,
+    tray: Option<&tray_icon::TrayIcon>,
+    paused: &AtomicBool,
+    sound_on: &AtomicBool,
+) {
     let menu_channel = MenuEvent::receiver();
     let mut msg: MSG = unsafe { mem::zeroed() };
     loop {
@@ -253,39 +230,12 @@ fn main() {
             break;
         }
         if msg.message == WM_APP_LANGUAGE {
-            // The watcher noticed the keyboard language changed: swap the
-            // tray icon (blue "ท" = Thai, green "E" = English).
-            if let Some(t) = &tray {
+            if let Some(t) = tray {
                 let _ = t.set_icon(Some(lang_icon(msg.wParam != 0)));
             }
-        } else if msg.message == WM_APP_STARTUP {
-            // The elevated helper finished (or the user cancelled UAC):
-            // show whatever startup state is actually registered now.
-            let mode = startup::mode();
-            autostart_item.set_text(startup_menu_text(mode));
-            if mode == startup::StartupMode::OnAdmin {
-                // The task covers future sign-ins; the instance running right
-                // now is still non-elevated. Tell the user how to switch over
-                // immediately if they need admin mode today.
-                show_error(
-                    "Admin startup is set — thaikeyfix will start as administrator \
-                     automatically from your next sign-in.\n\nTo use admin mode right \
-                     now: Quit thaikeyfix from this tray menu, then start it once \
-                     from an administrator terminal (or just sign out and back in).",
-                );
-            }
         } else if msg.message == WM_HOTKEY {
-            let result = if paused.load(Ordering::Relaxed) {
-                Ok(()) // hotkeys ignored while paused
-            } else {
-                match msg.wParam as i32 {
-                    HOTKEY_ID_SELECT => handle_selection(),
-                    HOTKEY_ID_AUTO => handle_auto(),
-                    _ => Ok(()),
-                }
-            };
-            if let Err(e) = result {
-                eprintln!("conversion error: {e}");
+            if !paused.load(Ordering::Relaxed) {
+                handle_hotkey(msg.wParam as i32);
             }
         } else {
             // Let the tray icon's hidden window process its messages.
@@ -294,87 +244,141 @@ fn main() {
                 DispatchMessageW(&msg);
             }
         }
-        // Handle tray menu clicks.
         if let Ok(event) = menu_channel.try_recv() {
-            if event.id == *quit_item.id() {
+            if !handle_menu_event(&event, items, paused, sound_on) {
                 break;
-            } else if event.id == *about_item.id() {
-                show_about();
-            } else if event.id == *pause_item.id() {
-                let now = !paused.load(Ordering::Relaxed);
-                paused.store(now, Ordering::Relaxed);
-                pause_item.set_text(if now { "Resume" } else { "Pause" });
-            } else if event.id == *sound_item.id() {
-                let now = !sound_on.load(Ordering::Relaxed);
-                sound_on.store(now, Ordering::Relaxed);
-                sound_item.set_text(if now {
-                    "Language sound: On"
-                } else {
-                    "Language sound: Off"
-                });
-                if now {
-                    // Confirmation chirp, and a quick way to verify the sound
-                    // path (speaker/volume) actually works on this machine.
-                    unsafe {
-                        Beep(BEEP_EN_HZ, 80);
-                    }
-                }
-            } else if event.id == *folder_menu_item.id() {
-                let enable = clipsave::folder_menu_disabled(); // Off -> turn On
-                let result = if enable {
-                    clipsave::set_folder_menu_disabled(false)
-                        .and_then(|_| clipsave::install_menu())
-                } else {
-                    clipsave::set_folder_menu_disabled(true)
-                        .and_then(|_| clipsave::uninstall_menu())
-                };
-                match result {
-                    Ok(()) => folder_menu_item.set_text(if enable {
-                        "Folder menu (save clipboard PNG): On"
-                    } else {
-                        "Folder menu (save clipboard PNG): Off"
-                    }),
-                    Err(e) => eprintln!("folder menu toggle failed: {e}"),
-                }
-            } else if event.id == *autostart_item.id() {
-                // Cycle Off -> On -> On (Administrator) -> Off. Steps that
-                // touch the admin task need elevation, so they go through a
-                // UAC-elevated helper; the menu text is refreshed when the
-                // helper reports back (WM_APP_STARTUP) — the user may cancel.
-                match startup::mode() {
-                    startup::StartupMode::Off => {
-                        match startup::enable_autostart() {
-                            Ok(()) => autostart_item
-                                .set_text(startup_menu_text(startup::StartupMode::On)),
-                            Err(e) => eprintln!("autostart toggle failed: {e}"),
-                        }
-                    }
-                    startup::StartupMode::On => {
-                        spawn_elevated("--install-admin-task", main_tid);
-                    }
-                    startup::StartupMode::OnAdmin => {
-                        spawn_elevated("--remove-admin-task", main_tid);
-                    }
-                }
             }
         }
     }
 }
 
+/// Run one hotkey; a low beep tells the user when nothing was converted.
+fn handle_hotkey(id: i32) {
+    let result = match id {
+        HOTKEY_ID_AUTO => handle_auto(),
+        HOTKEY_ID_SELECT => handle_selection(),
+        _ => return,
+    };
+    match result {
+        Ok(true) => {}
+        Ok(false) => fail_beep(),
+        Err(e) => {
+            eprintln!("conversion error: {e}");
+            fail_beep();
+        }
+    }
+}
+
+/// Handle a tray-menu click. Returns false when the app should quit.
+fn handle_menu_event(
+    event: &MenuEvent,
+    items: &TrayItems,
+    paused: &AtomicBool,
+    sound_on: &AtomicBool,
+) -> bool {
+    if event.id == *items.quit.id() {
+        return false;
+    }
+    if event.id == *items.about.id() {
+        show_about();
+    } else if event.id == *items.pause.id() {
+        let now = !paused.load(Ordering::Relaxed);
+        paused.store(now, Ordering::Relaxed);
+        items.pause.set_text(if now { "Resume" } else { "Pause" });
+    } else if event.id == *items.sound.id() {
+        let now = !sound_on.load(Ordering::Relaxed);
+        sound_on.store(now, Ordering::Relaxed);
+        if let Err(e) = prefs::set_bool(PREF_SOUND, now) {
+            eprintln!("could not save the sound setting: {e}");
+        }
+        items.sound.set_text(sound_text(now));
+        if now {
+            unsafe {
+                Beep(BEEP_EN_HZ, 80); // confirmation chirp / speaker check
+            }
+        }
+    } else if event.id == *items.folder_menu.id() {
+        toggle_folder_menu(&items.folder_menu);
+    } else if event.id == *items.autostart.id() {
+        toggle_autostart(&items.autostart);
+    }
+    true
+}
+
+/// Install or remove the Explorer folder menu to match the saved preference
+/// (fork: opt-in, off unless turned on from the tray).
+fn sync_folder_menu() {
+    let result = if clipsave::folder_menu_enabled() {
+        clipsave::install_menu()
+    } else {
+        clipsave::uninstall_menu()
+    };
+    if let Err(e) = result {
+        eprintln!("could not update the folder context menu: {e}");
+    }
+}
+
+fn toggle_folder_menu(item: &MenuItem) {
+    let enable = !clipsave::folder_menu_enabled();
+    let result = clipsave::set_folder_menu_enabled(enable).and_then(|_| {
+        if enable {
+            clipsave::install_menu()
+        } else {
+            clipsave::uninstall_menu()
+        }
+    });
+    match result {
+        Ok(()) => item.set_text(folder_menu_text(enable)),
+        Err(e) => {
+            eprintln!("folder menu toggle failed: {e}");
+            fail_beep();
+        }
+    }
+}
+
+fn toggle_autostart(item: &MenuItem) {
+    let enable = !startup::autostart_enabled();
+    let result = if enable {
+        startup::enable_autostart()
+    } else {
+        startup::disable_autostart()
+    };
+    match result {
+        Ok(()) => item.set_text(autostart_text(enable)),
+        Err(e) => {
+            eprintln!("autostart toggle failed: {e}");
+            fail_beep();
+        }
+    }
+}
+
+fn sound_text(on: bool) -> &'static str {
+    if on {
+        "Language sound: On"
+    } else {
+        "Language sound: Off"
+    }
+}
+
+fn folder_menu_text(on: bool) -> &'static str {
+    if on {
+        "Folder menu (save clipboard PNG): On"
+    } else {
+        "Folder menu (save clipboard PNG): Off"
+    }
+}
+
+fn autostart_text(on: bool) -> &'static str {
+    if on {
+        "Start with Windows: On"
+    } else {
+        "Start with Windows: Off"
+    }
+}
+
 /// Play a short beep when the user PRESSES a language-switch key and the
-/// keyboard language really changes — pitched by the NEW language (English =
-/// high, Thai = low).
-///
-/// Two conditions must both hold, which kills every false-beep source:
-///
-/// 1. A switch gesture was pressed within the last second: the ` (grave) key
-///    (Thai legacy toggle), Alt+Shift, Ctrl+Shift or Win+Space. Merely
-///    clicking between windows / taskbar icons involves no such key, so the
-///    focus-sync noise Windows produces when a window gains focus can never
-///    beep on its own.
-/// 2. The language of the foreground window actually changed. So typing a
-///    normal ` character, or app shortcuts holding Ctrl+Shift, stay silent —
-///    no language change follows them.
+/// keyboard language really changes — pitched by the NEW language. Also keeps
+/// the tray icon in step with the language of the focused window.
 fn spawn_language_sound_watcher(sound_on: Arc<AtomicBool>, paused: Arc<AtomicBool>, main_tid: u32) {
     thread::spawn(move || {
         let mut last_thai = foreground_lang().1;
@@ -387,12 +391,8 @@ fn spawn_language_sound_watcher(sound_on: Arc<AtomicBool>, paused: Arc<AtomicBoo
             }
             let (hwnd, thai) = foreground_lang();
             if hwnd == 0 {
-                // No foreground window (e.g. the secure desktop); skip.
-                continue;
+                continue; // no foreground window (e.g. the secure desktop)
             }
-            // The tray-icon indicator tracks the CURRENT language however it
-            // changed (switch key OR focusing a window in the other
-            // language) — unlike the beep, which needs a key gesture.
             if thai != icon_thai {
                 icon_thai = thai;
                 unsafe {
@@ -406,13 +406,7 @@ fn spawn_language_sound_watcher(sound_on: Arc<AtomicBool>, paused: Arc<AtomicBoo
             if changed && armed && sound_on.load(Ordering::Relaxed) && !paused.load(Ordering::Relaxed)
             {
                 gesture_at = None; // one beep per key press
-                dlog!(
-                    "[sound] language switched -> {}",
-                    if thai { "Thai (low beep)" } else { "English (high beep)" }
-                );
                 let hz = if thai { BEEP_TH_HZ } else { BEEP_EN_HZ };
-                // Beep blocks for the duration, but only on this watcher
-                // thread, so hotkey handling is unaffected.
                 unsafe {
                     Beep(hz, BEEP_MS);
                 }
@@ -422,12 +416,10 @@ fn spawn_language_sound_watcher(sound_on: Arc<AtomicBool>, paused: Arc<AtomicBoo
 }
 
 /// True while any language-switch key gesture is physically down: the `
-/// (grave) key without Ctrl (Ctrl+` is our own hotkey), Alt+Shift,
-/// Ctrl+Shift, or Win+Space. A gesture alone never beeps — the language must
-/// also change — so over-matching here is harmless.
+/// (grave) key without Ctrl, Alt+Shift, Ctrl+Shift, or Win+Space. A gesture
+/// alone never beeps — the language must also change.
 fn switch_gesture_down() -> bool {
-    // 0x8000 = down right now; bit 0 = was pressed since the previous poll,
-    // which catches a very quick tap between two polls.
+    // 0x8000 = down right now; bit 0 = was pressed since the previous poll.
     let down = |vk: i32| {
         let s = unsafe { GetAsyncKeyState(vk) } as u16;
         s & 0x8001 != 0
@@ -436,17 +428,12 @@ fn switch_gesture_down() -> bool {
     let shift = down(VK_SHIFT);
     let alt = down(VK_MENU);
     let win = down(VK_LWIN) || down(VK_RWIN);
-    (down(VK_OEM_3) && !ctrl)
-        || (alt && shift)
-        || (ctrl && shift)
-        || (win && down(VK_SPACE))
+    (down(VK_OEM_3) && !ctrl) || (alt && shift) || (ctrl && shift) || (win && down(VK_SPACE))
 }
 
 /// The keyboard language of the window the user is typing in right now.
-/// Returns (window handle as usize, is_thai). The handle is returned as a
-/// plain usize so the watcher thread can keep it across iterations (a raw
-/// HWND pointer is not Send). Returns (0, false) when no reliable reading is
-/// available this instant — callers skip that tick.
+/// Returns (window handle as usize, is_thai); (0, false) when no reliable
+/// reading is available this instant — callers skip that tick.
 fn foreground_lang() -> (usize, bool) {
     unsafe {
         let fore = GetForegroundWindow();
@@ -454,74 +441,74 @@ fn foreground_lang() -> (usize, bool) {
             return (0, false);
         }
         let fore_tid = GetWindowThreadProcessId(fore, ptr::null_mut());
-
-        // For WinUI/UWP apps (Windows 11 Notepad, Settings, Store apps...)
-        // the language switch lands on the thread of the FOCUSED CHILD window
-        // deep inside the frame — the top-level window's thread keeps a stale
-        // layout forever. GetGUIThreadInfo tells us which window really has
-        // keyboard focus; classic Win32 apps just report the same thread.
+        // WinUI/UWP apps (Windows 11 Notepad...) keep the layout on the
+        // thread of the FOCUSED child window, not the top-level frame.
         let mut tid = fore_tid;
         let mut gui: GUITHREADINFO = mem::zeroed();
         gui.cbSize = mem::size_of::<GUITHREADINFO>() as u32;
         if GetGUIThreadInfo(fore_tid, &mut gui) != 0 && !gui.hwndFocus.is_null() {
             tid = GetWindowThreadProcessId(gui.hwndFocus, ptr::null_mut());
         }
-
-        // The low word of the HKL is the language id; its low 10 bits are the
-        // primary language.
         let mut hkl = GetKeyboardLayout(tid);
         if hkl.is_null() && tid != fore_tid {
-            hkl = GetKeyboardLayout(fore_tid); // fall back to the frame thread
+            hkl = GetKeyboardLayout(fore_tid);
         }
         if hkl.is_null() {
-            return (0, false); // no layout info this tick; skip it
+            return (0, false);
         }
-        let langid = hkl as usize & 0xFFFF;
-        (fore as usize, langid & 0x3FF == LANG_THAI_PRIMARY)
+        (fore as usize, primary_lang(hkl) == LANG_THAI_PRIMARY)
     }
 }
 
-/// Tray-menu label for each startup mode.
-fn startup_menu_text(mode: startup::StartupMode) -> &'static str {
-    match mode {
-        startup::StartupMode::Off => "Start with Windows: Off",
-        startup::StartupMode::On => "Start with Windows: On",
-        startup::StartupMode::OnAdmin => "Start with Windows: On (Administrator)",
+/// Primary language id of a keyboard layout handle (low 10 bits of the low word).
+fn primary_lang(hkl: HKL) -> usize {
+    (hkl as usize & 0xFFFF) & 0x3FF
+}
+
+/// Fork addition: after a fix, switch the focused window to the language the
+/// text was converted INTO, so the next words come out right. No-op if that
+/// layout isn't installed or the window is already in it.
+fn switch_layout_to(thai: bool) {
+    if foreground_lang().1 == thai {
+        return;
+    }
+    let Some(target) = installed_layout(thai) else {
+        return;
+    };
+    unsafe {
+        let fore = GetForegroundWindow();
+        if fore.is_null() {
+            return;
+        }
+        let fore_tid = GetWindowThreadProcessId(fore, ptr::null_mut());
+        let mut gui: GUITHREADINFO = mem::zeroed();
+        gui.cbSize = mem::size_of::<GUITHREADINFO>() as u32;
+        let hwnd = if GetGUIThreadInfo(fore_tid, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+            gui.hwndFocus
+        } else {
+            fore
+        };
+        PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, target as LPARAM);
     }
 }
 
-/// Relaunch this exe elevated (UAC "runas") with `flag`, wait for it to
-/// finish on a background thread, then post WM_APP_STARTUP to the main
-/// thread so the tray menu can show the resulting state. If the user cancels
-/// the UAC prompt, ShellExecuteExW fails and we just report back unchanged.
-fn spawn_elevated(flag: &'static str, main_tid: u32) {
-    thread::spawn(move || {
-        if let Ok(exe) = std::env::current_exe() {
-            let exe_w = wide(&exe.to_string_lossy());
-            let verb_w = wide("runas");
-            let params_w = wide(flag);
-            unsafe {
-                let mut info: SHELLEXECUTEINFOW = mem::zeroed();
-                info.cbSize = mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-                info.fMask = SEE_MASK_NOCLOSEPROCESS;
-                info.lpVerb = verb_w.as_ptr();
-                info.lpFile = exe_w.as_ptr();
-                info.lpParameters = params_w.as_ptr();
-                // nShow = 0 (SW_HIDE); the helper has no window anyway.
-                if ShellExecuteExW(&mut info) != 0 && !info.hProcess.is_null() {
-                    WaitForSingleObject(info.hProcess, INFINITE);
-                    CloseHandle(info.hProcess);
-                }
-            }
+/// The installed keyboard layout for Thai or English, if any.
+fn installed_layout(thai: bool) -> Option<HKL> {
+    let want = if thai { LANG_THAI_PRIMARY } else { LANG_ENGLISH_PRIMARY };
+    unsafe {
+        let count = GetKeyboardLayoutList(0, ptr::null_mut());
+        if count <= 0 {
+            return None;
         }
-        unsafe {
-            PostThreadMessageW(main_tid, WM_APP_STARTUP, 0, 0);
-        }
-    });
+        let mut list: Vec<HKL> = vec![ptr::null_mut(); count as usize];
+        let got = GetKeyboardLayoutList(count, list.as_mut_ptr());
+        list.truncate(got.max(0) as usize);
+        list.into_iter().find(|&hkl| primary_lang(hkl) == want)
+    }
 }
 
-/// Small error popup (used by the elevated helper modes, which have no tray).
-fn show_error(msg: &str) {
+/// Popup used for warnings and the About box.
+fn show_message(msg: &str) {
     unsafe {
         MessageBoxW(
             ptr::null_mut(),
@@ -532,49 +519,48 @@ fn show_error(msg: &str) {
     }
 }
 
+fn fail_beep() {
+    unsafe {
+        Beep(FAIL_BEEP_HZ, FAIL_BEEP_MS);
+    }
+}
+
+/// Explorer passes the folder as `"%V"`. For a drive root (`C:\`) the trailing
+/// backslash escapes the closing quote, so the argument arrives as `C:"`.
+/// Folder names cannot contain `"`, so a trailing quote always means that.
+fn normalize_dir_arg(arg: &str) -> PathBuf {
+    match arg.strip_suffix('"') {
+        Some(stem) => PathBuf::from(format!("{stem}\\")),
+        None => PathBuf::from(arg),
+    }
+}
+
 /// `--save-clipboard-png "<folder>"`: save the clipboard image as a PNG in
 /// that folder, give feedback, and exit.
 fn run_save_clipboard(dir: Option<&str>) {
     let dir = dir
-        .map(PathBuf::from)
+        .map(normalize_dir_arg)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     match clipsave::save_clipboard_png(&dir) {
-        // Underscore-prefixed: dlog! compiles to nothing in release builds,
-        // so without it the release build warns about an unused variable.
         Ok(_path) => {
             dlog!("[clipsave] saved {}", _path.display());
-            // The new file appears in the folder immediately; a soft chirp is
-            // enough confirmation — no popup to click away.
             unsafe {
                 Beep(1000, 80);
             }
         }
-        Err(msg) => unsafe {
-            MessageBoxW(
-                ptr::null_mut(),
-                wide(&msg).as_ptr(),
-                wide("thaikeyfix — Save clipboard image").as_ptr(),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        },
+        Err(msg) => show_message(&msg),
     }
 }
 
-/// Pop up a small About dialog carrying the author's signature.
 fn show_about() {
-    let text = format!(
-        "thaikeyfix\nThai <-> English keyboard-layout fixer\n\nCtrl+`  : convert highlighted text\nCtrl+1  : auto-convert the last word (no need to highlight)\nLanguage switch : beep — high = English, low = Thai\nRight-click a folder background : Save clipboard image to PNG\n\nMade by {SIGNATURE}"
-    );
-    let title = "About thaikeyfix";
-    unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            wide(&text).as_ptr(),
-            wide(title).as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
+    show_message(&format!(
+        "thaikeyfix\nThai <-> English keyboard-layout fixer\n\n\
+         {HOTKEY_AUTO_LABEL} : fix the word just before the cursor\n\
+         {HOTKEY_SELECT_LABEL} : fix the highlighted text\n\
+         Low beep = nothing was converted\n\n\
+         Made by {SIGNATURE}\n{FORK_NOTE} (clipboard-safe, no admin mode)"
+    ));
 }
 
 /// UTF-16, null-terminated, for the wide Win32 APIs.
@@ -582,8 +568,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Decode one of the 32x32 PNG icons embedded in the exe (assets/icon_*.png)
-/// into a tray icon.
+/// Decode one of the 32x32 PNG icons embedded in the exe into a tray icon.
 fn load_icon(bytes: &[u8]) -> Icon {
     let decoder = png::Decoder::new(bytes);
     let mut reader = decoder.read_info().expect("bad embedded icon");
@@ -593,8 +578,6 @@ fn load_icon(bytes: &[u8]) -> Icon {
     Icon::from_rgba(buf, info.width, info.height).expect("bad embedded icon")
 }
 
-/// Tray icon for the current language: blue "ท" for Thai, green "E" for
-/// English — a big, always-visible language indicator next to the clock.
 fn lang_icon(thai: bool) -> Icon {
     if thai {
         load_icon(include_bytes!("../assets/icon_th.png"))
@@ -603,102 +586,126 @@ fn lang_icon(thai: bool) -> Icon {
     }
 }
 
-/// Ctrl+` : convert whatever the user has already highlighted.
-fn handle_selection() -> Result<(), Box<dyn std::error::Error>> {
+/// Save the whole clipboard, run `work`, then put the clipboard back exactly
+/// as it was — also when `work` fails.
+fn with_saved_clipboard<F>(work: F) -> AnyResult<bool>
+where
+    F: FnOnce() -> AnyResult<bool>,
+{
+    let saved = clipguard::snapshot()?;
+    let result = work();
+    let restored = clipguard::restore(&saved);
+    let done = result?;
+    restored?;
+    Ok(done)
+}
+
+/// Ctrl+Alt+Shift+Space : convert whatever the user has already highlighted.
+fn handle_selection() -> AnyResult<bool> {
     dlog!("[selection] hotkey fired");
-    // The user is probably still physically holding Ctrl and the ` key. If we
-    // simulate keys now they collide with what's held down, so wait for the
-    // hotkey to lift first.
-    wait_for_modifiers_release();
-
+    wait_for_hotkey_release();
     let mut enigo = Enigo::new(&Settings::default())?;
-    let mut clipboard = Clipboard::new()?;
-
-    // Remember the existing clipboard so we can restore it afterwards.
-    let previous = clipboard.get_text().ok();
-
-    // Copy the current selection (reliably; see copy_selection).
-    let selected = copy_selection(&mut enigo, &mut clipboard);
-    if selected.is_empty() {
-        dlog!("[selection] nothing copied. Did you highlight text?");
-        restore(&mut clipboard, previous);
-        return Ok(());
-    }
-    dlog!("[selection] copied: {selected:?}");
-
-    paste_converted(&mut enigo, &mut clipboard, &selected, previous)
+    with_saved_clipboard(|| {
+        let selected = copy_selection(&mut enigo);
+        if selected.is_empty() {
+            return Ok(false);
+        }
+        let converted = layout::convert(&selected);
+        if converted == selected {
+            return Ok(false);
+        }
+        paste_text(&mut enigo, &converted)?;
+        switch_layout_to(!selected.chars().any(layout::is_thai));
+        Ok(true)
+    })
 }
 
-/// Ctrl+1 : no selection needed. Reads the current line up to the cursor,
-/// finds the trailing same-script token, selects exactly that token and
-/// converts it. Stays on one line so it never touches previous lines.
-fn handle_auto() -> Result<(), Box<dyn std::error::Error>> {
+/// Ctrl+Alt+Space : no selection needed. Reads the current line up to the
+/// cursor, finds the trailing same-script word, selects exactly it, verifies
+/// the selection and converts it.
+fn handle_auto() -> AnyResult<bool> {
     dlog!("[auto] hotkey fired");
-    wait_for_modifiers_release();
-
+    wait_for_hotkey_release();
     let mut enigo = Enigo::new(&Settings::default())?;
-    let mut clipboard = Clipboard::new()?;
-    let previous = clipboard.get_text().ok();
-
-    // 1) Select from the cursor back to the start of the CURRENT line and read
-    //    it. Staying on one line means we never grab a previous line.
-    select_to_line_start(&mut enigo);
-    let line = copy_selection(&mut enigo, &mut clipboard);
-    dlog!("[auto] line before cursor: {line:?}");
-
-    // 2) Collapse the selection back to the caret (its right edge).
-    let _ = enigo.key(Key::RightArrow, Direction::Click);
-    thread::sleep(Duration::from_millis(30));
-
-    // 3) Find the trailing token: same script, no whitespace crossing.
-    let run = trailing_run(&line);
-    dlog!("[auto] run to convert: {run:?}");
-    let n = run.chars().count();
-    if n == 0 {
-        dlog!("[auto] no word directly before the cursor.");
-        restore(&mut clipboard, previous);
-        return Ok(());
-    }
-
-    // 4) Select exactly that token (Shift+Left n times) — no clipboard reads in
-    //    the loop, so nothing to race.
-    let _ = enigo.key(Key::Shift, Direction::Press);
-    for _ in 0..n {
-        let _ = enigo.key(Key::LeftArrow, Direction::Click);
-    }
-    let _ = enigo.key(Key::Shift, Direction::Release);
-    thread::sleep(Duration::from_millis(30));
-
-    // 5) Convert the token we already know and paste it over that selection.
-    paste_converted(&mut enigo, &mut clipboard, &run, previous)
+    with_saved_clipboard(|| {
+        select_to_line_start(&mut enigo);
+        let line = copy_selection(&mut enigo);
+        if line.is_empty() {
+            // Nothing before the cursor (or nothing copied): no selection to
+            // collapse, so don't press Right — it would move the caret.
+            return Ok(false);
+        }
+        press(&mut enigo, Key::RightArrow); // collapse back to the caret
+        let run = trailing_run(&line);
+        if run.is_empty() {
+            return Ok(false);
+        }
+        let Some(replacement) = select_run_verified(&mut enigo, &run) else {
+            return Ok(false);
+        };
+        paste_text(&mut enigo, &replacement)?;
+        switch_layout_to(!run.chars().any(layout::is_thai));
+        Ok(true)
+    })
 }
 
-/// Shared tail: convert `selected`, paste it over the current selection, then
-/// restore the previous clipboard.
-fn paste_converted(
-    enigo: &mut Enigo,
-    clipboard: &mut Clipboard,
-    selected: &str,
-    previous: Option<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let converted = layout::convert(selected);
-    dlog!("[convert] {selected:?} -> {converted:?}");
-    if converted == selected {
-        // Nothing on the keyboard map changed; leave everything alone.
-        dlog!("[convert] no change; nothing pasted");
-        restore(clipboard, previous);
-        return Ok(());
+/// Select the `run` that ends at the caret and return the text to paste.
+///
+/// Upstream pressed Shift+Left once per character, but editors move the caret
+/// over a Thai consonant together with its upper/lower vowel and tone marks,
+/// so Thai runs were over-selected and the character before the word got
+/// replaced too. Here we start from a caret-stop estimate, copy the selection
+/// to check it, and widen it if it is short. If the editor selected extra
+/// text in front (e.g. the space a leading Thai mark sits on), that text is
+/// kept by pasting it back in front of the converted word.
+fn select_run_verified(enigo: &mut Enigo, run: &str) -> Option<String> {
+    shift_left(enigo, caret_stops_guess(run));
+    for _ in 0..SELECT_FIX_ATTEMPTS {
+        let selected = copy_selection(enigo);
+        if let Some(replacement) = replacement_for(&selected, run) {
+            return Some(replacement);
+        }
+        if selected.is_empty() || !run.ends_with(selected.as_str()) {
+            break; // not a piece of our word: give up safely
+        }
+        shift_left(enigo, 1); // selection too short: widen by one caret stop
     }
+    press(enigo, Key::RightArrow); // drop the selection, leave text untouched
+    None
+}
 
-    clipboard.set_text(converted)?;
+/// What to paste over `selected`: any extra text the editor included in front
+/// of `run`, followed by `run` converted. None if `selected` doesn't end with
+/// the whole run, or if converting changes nothing.
+fn replacement_for(selected: &str, run: &str) -> Option<String> {
+    let prefix = selected.strip_suffix(run)?;
+    let converted = layout::convert(run);
+    if converted == run {
+        return None;
+    }
+    Some(format!("{prefix}{converted}"))
+}
+
+/// Thai vowel/tone marks that sit above or below a consonant (no caret stop
+/// of their own in editors).
+fn is_thai_combining(c: char) -> bool {
+    matches!(c, '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}')
+}
+
+/// How many Shift+Left presses should cover `run` in a typical editor.
+fn caret_stops_guess(run: &str) -> usize {
+    run.chars().filter(|&c| !is_thai_combining(c)).count().max(1)
+}
+
+/// Put `text` on the clipboard (hidden from Win+V history) and paste it.
+fn paste_text(enigo: &mut Enigo, text: &str) -> AnyResult<()> {
+    dlog!("[paste] {text:?}");
+    clipguard::set_text_private(text)?;
     thread::sleep(Duration::from_millis(60));
     send_ctrl_combo(enigo, 'v');
-
-    // Word (and some other apps) read the clipboard a beat AFTER Ctrl+V. If we
-    // restore the old clipboard too soon, the app ends up pasting the old text.
-    thread::sleep(Duration::from_millis(400));
-
-    restore(clipboard, previous);
+    // Word (and some other apps) read the clipboard a beat AFTER Ctrl+V; the
+    // caller restores the old clipboard after this returns.
+    thread::sleep(Duration::from_millis(PASTE_SETTLE_MS));
     Ok(())
 }
 
@@ -709,10 +716,9 @@ enum Script {
     Latin,
 }
 
-/// Thai block -> Thai; whitespace -> None (neutral, doesn't break a run);
-/// everything else -> Latin.
+/// Thai block -> Thai; whitespace -> None (stops a run); everything else -> Latin.
 fn script_of(c: char) -> Option<Script> {
-    if ('\u{0E00}'..='\u{0E7F}').contains(&c) {
+    if layout::is_thai(c) {
         Some(Script::Thai)
     } else if c.is_whitespace() {
         None
@@ -721,11 +727,48 @@ fn script_of(c: char) -> Option<Script> {
     }
 }
 
+/// The trailing run of same-script, non-whitespace characters in `line`.
+/// E.g. "hello mflv[" -> "mflv[". Stops at a space or a Thai/Latin change.
+fn trailing_run(line: &str) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut target: Option<Script> = None;
+    for c in line.chars().rev() {
+        match script_of(c) {
+            None => break,
+            Some(s) => match target {
+                None => {
+                    target = Some(s);
+                    out.push(c);
+                }
+                Some(t) if s == t => out.push(c),
+                Some(_) => break,
+            },
+        }
+    }
+    out.reverse();
+    out.into_iter().collect()
+}
+
+fn press(enigo: &mut Enigo, key: Key) {
+    let _ = enigo.key(key, Direction::Click);
+    thread::sleep(Duration::from_millis(KEY_SETTLE_MS));
+}
+
 /// Press Ctrl + <key> + release Ctrl.
 fn send_ctrl_combo(enigo: &mut Enigo, key: char) {
     let _ = enigo.key(Key::Control, Direction::Press);
     let _ = enigo.key(Key::Unicode(key), Direction::Click);
     let _ = enigo.key(Key::Control, Direction::Release);
+}
+
+/// Extend the selection `n` caret stops to the left.
+fn shift_left(enigo: &mut Enigo, n: usize) {
+    let _ = enigo.key(Key::Shift, Direction::Press);
+    for _ in 0..n {
+        let _ = enigo.key(Key::LeftArrow, Direction::Click);
+    }
+    let _ = enigo.key(Key::Shift, Direction::Release);
+    thread::sleep(Duration::from_millis(KEY_SETTLE_MS));
 }
 
 /// Select from the caret back to the start of the current line: Shift+Home.
@@ -736,63 +779,69 @@ fn select_to_line_start(enigo: &mut Enigo) {
     thread::sleep(Duration::from_millis(20));
 }
 
-/// The trailing run of same-script, non-whitespace characters in `line`
-/// (scanning from the end). E.g. "hello mflv[" -> "mflv[". Stops at a space or
-/// at a change between Thai and Latin, so it never reaches across a word/line.
-fn trailing_run(line: &str) -> String {
-    let mut out: Vec<char> = Vec::new();
-    let mut target: Option<Script> = None;
-    for c in line.chars().rev() {
-        match script_of(c) {
-            None => break, // whitespace -> stop
-            Some(s) => match target {
-                None => {
-                    target = Some(s);
-                    out.push(c);
-                }
-                Some(t) if s == t => out.push(c),
-                Some(_) => break, // script change -> stop
-            },
-        }
-    }
-    out.reverse();
-    out.into_iter().collect()
-}
-
-/// Copy the current selection reliably. We first stamp the clipboard with a
-/// sentinel, send Ctrl+C, then poll until the clipboard actually changes — so we
-/// never read stale contents from a previous copy (the bug that made auto-mode
-/// grab only one character). Returns "" if nothing was copied.
-fn copy_selection(enigo: &mut Enigo, clipboard: &mut Clipboard) -> String {
-    let sentinel = "\u{1}__thaikeyfix_sentinel__";
-    let _ = clipboard.set_text(sentinel);
-    thread::sleep(Duration::from_millis(20));
+/// Copy the current selection. Watches the clipboard sequence number to know
+/// when Ctrl+C has landed, so stale contents are never read and no sentinel
+/// text is ever written. Returns "" if nothing was copied.
+fn copy_selection(enigo: &mut Enigo) -> String {
+    let before = clipguard::sequence();
     send_ctrl_combo(enigo, 'c');
-    for _ in 0..40 {
-        thread::sleep(Duration::from_millis(20));
-        if let Ok(t) = clipboard.get_text() {
-            if t != sentinel {
-                return t;
-            }
+    for _ in 0..COPY_POLL_TRIES {
+        thread::sleep(Duration::from_millis(COPY_POLL_MS));
+        if clipguard::sequence() == before {
+            continue;
+        }
+        if let Some(text) = clipguard::get_text() {
+            return text;
         }
     }
     String::new()
 }
 
-/// Poll until Ctrl, Alt and both trigger keys (` and 1) are physically
-/// released (up to ~1s), so simulated keystrokes don't collide with held keys.
-fn wait_for_modifiers_release() {
+/// Wait until the hotkey's keys are physically released (up to ~1 s), so
+/// simulated keystrokes don't combine with keys the user still holds.
+fn wait_for_hotkey_release() {
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
     for _ in 0..100 {
-        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
-        if !down(VK_MENU) && !down(VK_CONTROL) && !down(VK_OEM_3) && !down(VK_1) {
+        if !down(VK_MENU) && !down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_SPACE) {
             return;
         }
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn restore(clipboard: &mut Clipboard, previous: Option<String>) {
-    if let Some(prev) = previous {
-        let _ = clipboard.set_text(prev);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_run_stops_at_space_and_script_change() {
+        assert_eq!(trailing_run("hello mflv["), "mflv[");
+        assert_eq!(trailing_run("ฉันชอบl;ylfu"), "l;ylfu");
+        assert_eq!(trailing_run("abc "), "");
+        assert_eq!(trailing_run(""), "");
+    }
+
+    #[test]
+    fn caret_stops_skip_thai_marks() {
+        assert_eq!(caret_stops_guess("l;ylfu"), 6);
+        assert_eq!(caret_stops_guess("สวัสดี"), 4);
+        assert_eq!(caret_stops_guess("้ำสสน"), 4); // "hello" typed in Thai mode
+    }
+
+    #[test]
+    fn replacement_converts_and_keeps_extra_prefix() {
+        assert_eq!(replacement_for("l;ylfu", "l;ylfu").as_deref(), Some("สวัสดี"));
+        // Editor also selected the space the leading tone mark sits on.
+        assert_eq!(replacement_for(" ้ำสสน", "้ำสสน").as_deref(), Some(" hello"));
+        // Selection shorter than the word: not usable yet.
+        assert_eq!(replacement_for("ylfu", "l;ylfu"), None);
+        // Whitespace only: converting changes nothing.
+        assert_eq!(replacement_for("   ", "   "), None);
+    }
+
+    #[test]
+    fn drive_root_argument_is_repaired() {
+        assert_eq!(normalize_dir_arg("C:\""), PathBuf::from("C:\\"));
+        assert_eq!(normalize_dir_arg(r"C:\Users\me"), PathBuf::from(r"C:\Users\me"));
     }
 }

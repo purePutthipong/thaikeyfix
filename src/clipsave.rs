@@ -21,9 +21,8 @@ pub const MENU_TEXT: &str = "Save clipboard image to PNG";
 /// Our entry under the folder-background context menu (HKCU = per-user).
 const SHELL_KEY: &str = r"Software\Classes\Directory\Background\shell\thaikeyfix.SaveClipPng";
 
-/// Where thaikeyfix keeps its own settings.
-const PREF_KEY: &str = r"Software\thaikeyfix";
-const PREF_DISABLED: &str = "folder_menu_disabled";
+/// Preference name (see prefs.rs) for the opt-in folder menu.
+const PREF_ENABLED: &str = "folder_menu_enabled";
 
 /// Save the clipboard image into `dir`. Returns the created file's path.
 pub fn save_clipboard_png(dir: &Path) -> Result<PathBuf, String> {
@@ -100,25 +99,21 @@ pub fn install_menu() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Remove the context-menu entry.
+/// Remove the context-menu entry (already absent counts as success).
 pub fn uninstall_menu() -> std::io::Result<()> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(SHELL_KEY)
+    match RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(SHELL_KEY) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
-/// Has the user turned the folder menu off from the tray? (Persisted, so an
-/// app restart doesn't silently re-install it against their wishes.)
-pub fn folder_menu_disabled() -> bool {
-    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(PREF_KEY)
-        .and_then(|k| k.get_value::<u32, _>(PREF_DISABLED))
-        .map(|v| v == 1)
-        .unwrap_or(false)
+/// Fork change: the folder menu is opt-in (upstream wrote it to the registry
+/// on every start unless the user had turned it off).
+pub fn folder_menu_enabled() -> bool {
+    crate::prefs::get_bool(PREF_ENABLED, false)
 }
 
-pub fn set_folder_menu_disabled(disabled: bool) -> std::io::Result<()> {
-    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(PREF_KEY)?;
-    key.set_value(PREF_DISABLED, &u32::from(disabled))
+pub fn set_folder_menu_enabled(enabled: bool) -> std::io::Result<()> {
+    crate::prefs::set_bool(PREF_ENABLED, enabled)
 }

@@ -43,7 +43,7 @@ const PAIRS: &[(char, char)] = &[
 ];
 
 /// True if `c` is in the Thai Unicode block.
-fn is_thai(c: char) -> bool {
+pub fn is_thai(c: char) -> bool {
     ('\u{0E00}'..='\u{0E7F}').contains(&c)
 }
 
